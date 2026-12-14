@@ -9,6 +9,8 @@ Un ESP32 lee la luz con un LDR y mueve un servo según la lectura. Un LED indica
 - [Funcionamiento](#funcionamiento)
 - [Estructura del programa](#estructura-del-programa)
   - [Las tasks](#las-tasks)
+  - [El event group y las tasks en el tiempo](#el-event-group-y-las-tasks-en-el-tiempo)
+  - [El recorrido de una lectura](#el-recorrido-de-una-lectura)
   - [Mecanismos de comunicación y sincronización](#mecanismos-de-comunicación-y-sincronización)
 - [Detalle de los drivers](#detalle-de-los-drivers)
   - [Botón](#botón-bsp_button)
@@ -134,6 +136,51 @@ flowchart LR
 | `oled_task` | 1 | Cada 200 ms | Dibuja el estado |
 
 Las prioridades siguen dos ideas: quien recibe un dato va por encima de quien lo produce, para que las colas estén casi vacías, y la pantalla va al final porque es lo más lento y lo menos urgente.
+
+### El event group y las tasks en el tiempo
+
+Un event group es un conjunto de bits que todas las tasks pueden consultar o esperar. Aquí se usa uno, `SYSTEM_ON`. La gráfica muestra un segundo del sistema: una pulsación lo enciende y otra lo apaga.
+
+![Línea de tiempo del bit SYSTEM_ON y de las cinco tasks durante un segundo, con el sistema encendido entre los 130 y los 610 ms](docs/img/linea_de_tiempo_tasks.png)
+
+Qué observar:
+
+1. **Apagado, al inicio:** `ldr_task` duerme esperando el bit. Como no produce datos, `servo_task` también duerme.
+2. **Encendido:** `button_task` pone el bit en 1 y `ldr_task` despierta en ese momento. Cada lectura, una cada 50 ms, despierta a `servo_task`, y cada ángulo a `alarm_task`.
+3. **Apagado otra vez:** el bit vuelve a 0 y las lecturas se detienen. `alarm_task` espera 200 ms sin recibir nada y apaga el LED.
+4. **`oled_task` nunca se detiene:** consulta el bit sin esperarlo, para mostrar también `SISTEMA OFF`. Por eso la pantalla puede tardar hasta unos 235 ms en reflejar un cambio.
+
+### El recorrido de una lectura
+
+En la gráfica, las tres tasks centrales parecen trabajar a la vez. En realidad cada una despierta a la siguiente:
+
+```mermaid
+sequenceDiagram
+    participant B as button_task
+    participant E as Event group
+    participant L as ldr_task
+    participant S as servo_task
+    participant A as alarm_task
+
+    Note over L: duerme esperando el bit
+    Note over S: duerme esperando light_queue
+    Note over A: duerme esperando angle_queue
+
+    B->>E: SYSTEM_ON = 1
+    E-->>L: despierta
+
+    loop Cada 50 ms, mientras SYSTEM_ON = 1
+        L->>L: lee el LDR (2480)
+        L->>S: light_queue: 2480
+        S->>S: mueve el servo a 120°
+        S->>A: angle_queue: 120
+        A->>A: no es extremo ni centro: LED apagado
+    end
+
+    B->>E: SYSTEM_ON = 0
+    Note over L,S: sin lecturas, vuelven a dormir
+    Note over A: 200 ms sin datos: apaga el LED
+```
 
 ### Mecanismos de comunicación y sincronización
 
