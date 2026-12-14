@@ -9,8 +9,8 @@
 
 /* Initializes every board peripheral */
 /**
- * @brief Initializes the RGB LED, the servo, the button and the display. Safe to call more
- * than once.
+ * @brief Initializes the RGB LED, the servo, the button, the ADC and the display. Safe to call
+ * more than once.
  *
  * @return ESP_OK if everything is ready, or the error code of the driver that failed.
  */

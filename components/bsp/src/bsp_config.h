@@ -9,6 +9,7 @@
 #include "driver/gpio.h"
 #include "driver/i2c_types.h"
 #include "driver/ledc.h"
+#include "hal/adc_types.h"
 
 /* RGB LED pins */
 /**
@@ -70,6 +71,17 @@
 /* 30 ms: longer than the usual contact bounce (5-20 ms), short enough to feel instant */
 #define BSP_BUTTON_DEBOUNCE_MS              30
 
+/* ADC unit: 1, because unit 2 is shared with the WiFi */
+#define BSP_ADC_UNIT                        ADC_UNIT_1
+/* LDR input: channel 6 of unit 1 is wired to GPIO34, an input-only pin */
+#define BSP_ADC_LDR_CHANNEL                 ADC_CHANNEL_6
+/* 12 dB: the widest input range, up to ~3.1 V, because the LDR divider works with 3.3 V */
+#define BSP_ADC_ATTENUATION                 ADC_ATTEN_DB_12
+/* 12 bits: the maximum of the ESP32, readings from 0 to 4095 */
+#define BSP_ADC_BITWIDTH                    ADC_BITWIDTH_12
+/* 16 readings per average: reduces the noise and takes less than 2 ms */
+#define BSP_ADC_SAMPLE_COUNT                16
+
 /* Display pins: the usual I2C pins of the DevKit (21 and 22), swapped to fit the wiring */
 #define BSP_DISPLAY_SDA_GPIO                GPIO_NUM_22
 #define BSP_DISPLAY_SCL_GPIO                GPIO_NUM_21
@@ -77,7 +89,7 @@
 #define BSP_DISPLAY_I2C_PORT                I2C_NUM_0
 /* Usual address of the SSD1306 modules */
 #define BSP_DISPLAY_I2C_ADDRESS             0x3C
-/* 400 kHz: the maximum of the SSD1306; a full screen takes ~25 ms */
+/* 400 kHz: the maximum of the SSD1306; a full screen takes ~35 ms (measured) */
 #define BSP_DISPLAY_I2C_FREQ_HZ             400000
 /* 50 ms: far above the ~1 ms of one transfer, so only a blocked bus reaches it */
 #define BSP_DISPLAY_I2C_TIMEOUT_MS          50

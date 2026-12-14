@@ -3,6 +3,7 @@
  * @brief Initializes all the hardware of the board.
  */
 #include "bsp.h"
+#include "bsp_adc.h"
 #include "bsp_button.h"
 #include "bsp_display.h"
 #include "bsp_rgb_led.h"
@@ -32,6 +33,13 @@ esp_err_t bsp_init(void)
 
     /* Button */
     err = bsp_button_init();
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /* ADC */
+    err = bsp_adc_init();
 
     if (err != ESP_OK) {
         return err;
