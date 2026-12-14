@@ -1,0 +1,8 @@
+build/
+managed_components/
+# Generated from sdkconfig.defaults + menuconfig choices; sdkconfig.defaults is the tracked source
+sdkconfig
+sdkconfig.old
+.vscode/
+.clangd
+.cache/

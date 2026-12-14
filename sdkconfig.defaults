@@ -1,0 +1,7 @@
+# Only applied when sdkconfig does not exist yet (fresh clone or after deleting it)
+
+CONFIG_IDF_TARGET="esp32"
+
+# 1000 Hz: 1 tick = 1 ms, so pdMS_TO_TICKS() is exact for every delay.
+# With the default 100 Hz a 15 ms delay would be truncated to 1 tick (10 ms).
+CONFIG_FREERTOS_HZ=1000
