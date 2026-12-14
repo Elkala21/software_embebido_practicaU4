@@ -1,0 +1,6 @@
+dependencies:
+  idf: ">=5.5"
+  # Not in the ESP Component Registry; pinned to a release tag so every build gets the same code
+  u8g2:
+    git: https://github.com/olikraus/u8g2.git
+    version: "2.37.1"

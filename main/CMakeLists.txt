@@ -1,2 +1,3 @@
 idf_component_register(SRCS "main.c"
-                       PRIV_REQUIRES log)
+                       PRIV_REQUIRES bsp
+                                     log)
