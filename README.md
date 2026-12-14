@@ -2,12 +2,14 @@
 
 Un ESP32 lee la luz con un LDR y mueve un servo según la lectura. Un LED indica si el servo llegó a un extremo o al centro, una pantalla OLED muestra el estado y un botón enciende y apaga el sistema.
 
-> **Estado:** en desarrollo. Los drivers están terminados y probados en la placa. Las tasks se están agregando una por una.
-
 ## Índice
 
 - [Hardware](#hardware)
 - [Compilar y grabar](#compilar-y-grabar)
+- [Funcionamiento](#funcionamiento)
+- [Estructura del programa](#estructura-del-programa)
+  - [Las tasks](#las-tasks)
+  - [Mecanismos de comunicación y sincronización](#mecanismos-de-comunicación-y-sincronización)
 - [Detalle de los drivers](#detalle-de-los-drivers)
   - [Botón](#botón-bsp_button)
   - [LDR y ADC](#ldr-y-adc-bsp_adc)
@@ -42,6 +44,116 @@ Requiere ESP-IDF v5.5 o posterior. La primera compilación necesita internet par
 idf.py build
 idf.py -p PUERTO flash monitor
 ```
+
+## Funcionamiento
+
+El sistema arranca apagado. Cada pulsación del botón lo enciende o lo apaga.
+
+| Ángulo del servo | LED |
+|---|---|
+| 0-5° o 175-180° (extremos) | Rojo |
+| 85-95° (centro) | Verde |
+| Cualquier otro | Apagado |
+
+Al apagarlo, el servo se queda donde está, el LED se apaga y la pantalla muestra `SISTEMA OFF`. Encendido, muestra la lectura del LDR, el ángulo y el color del LED.
+
+**Ajustar a la luz del lugar.** En [`system_tasks.c`](main/system_tasks.c), `LDR_RAW_DARK` es la lectura que corresponde a 0° y `LDR_RAW_BRIGHT` la de 180°. Si el LED rojo queda encendido con la luz normal, hay que medir de nuevo: la pantalla muestra la lectura (`Luz`) con el LDR tapado y con la lámpara.
+
+## Estructura del programa
+
+```
+main/
+  main.c              Inicializa la placa y arranca las tasks
+  system_tasks.c/.h   Las cinco tasks y su comunicación
+components/bsp/
+  include/            Headers públicos: un driver por parte del hardware
+  src/                Implementación y bsp_config.h (pines y configuración)
+```
+
+Cada flecha significa "usa a". Las punteadas son dependencias entre componentes (`PRIV_REQUIRES`).
+
+```mermaid
+flowchart TD
+    subgraph APP["Aplicación (main)"]
+        main_c["main.c"]
+        tasks["system_tasks.c"]
+    end
+
+    subgraph BOARD["BSP"]
+        button["bsp_button"]
+        adc["bsp_adc"]
+        servo["bsp_servo"]
+        led["bsp_rgb_led"]
+        display["bsp_display"]
+    end
+
+    subgraph IDF["ESP-IDF y librerías"]
+        rtos["FreeRTOS / log"]
+        drivers["esp_driver_gpio / ledc / mcpwm / i2c, esp_adc"]
+        u8g2["u8g2"]
+    end
+
+    main_c --> tasks
+    APP -.-> BOARD
+    APP -.-> rtos
+    button -.-> rtos
+    BOARD -.-> drivers
+    display -.-> u8g2
+```
+
+`bsp_config.h` es privado del componente `bsp`, así que la aplicación no conoce los pines.
+
+### Las tasks
+
+```mermaid
+flowchart LR
+    boton(["Botón"]) -- "interrupción<br/>y semáforo" --> button_task
+    button_task -- "SYSTEM_ON" --> events{{"Event group"}}
+    events --> ldr_task
+    events --> oled_task
+
+    ldr(["LDR"]) -- "ADC" --> ldr_task
+    ldr_task -- "light_queue" --> servo_task
+    servo_task -- "angle_queue" --> alarm_task
+
+    servo_task --> servo(["Servo"])
+    alarm_task --> led(["LED RGB"])
+
+    servo_task -- "lectura y ángulo" --> status[("Estado<br/>con mutex")]
+    alarm_task -- "color" --> status
+    status --> oled_task
+    oled_task --> oled(["OLED"])
+```
+
+| Task | Prioridad | Qué la despierta | Qué hace |
+|---|---|---|---|
+| `button_task` | 5 | El semáforo del botón | Cambia el bit `SYSTEM_ON` |
+| `servo_task` | 4 | Un dato en `light_queue` | Convierte la lectura en ángulo y mueve el servo |
+| `alarm_task` | 4 | Un dato en `angle_queue`, o 200 ms sin datos | Enciende el LED rojo o verde, o lo apaga |
+| `ldr_task` | 3 | Cada 50 ms, si el sistema está encendido | Lee el LDR |
+| `oled_task` | 1 | Cada 200 ms | Dibuja el estado |
+
+Las prioridades siguen dos ideas: quien recibe un dato va por encima de quien lo produce, para que las colas estén casi vacías, y la pantalla va al final porque es lo más lento y lo menos urgente.
+
+### Mecanismos de comunicación y sincronización
+
+| Mecanismo | Dónde | Por qué ese |
+|---|---|---|
+| Semáforo binario | Interrupción del botón → `button_task` | Solo avisa que algo pasó, sin datos, y se puede usar desde una interrupción |
+| Event group | Encendido y apagado | Varias tasks consultan o esperan el mismo estado sin consumirlo |
+| Colas | Lectura y ángulo | Llevan datos en orden de una task a otra, y quien recibe duerme mientras no haya |
+| Mutex | Estado para la pantalla | Evita que se lea mientras otra task lo escribe |
+
+**Decisiones**
+
+- *¿Por qué dos colas y no una?* Cada dato de una cola lo recibe una sola task. Si `servo_task` y `alarm_task` leyeran la misma, se repartirían las lecturas.
+- *¿Cómo se entera `alarm_task` de que se apagó el sistema?* Dejan de llegar ángulos. Espera 200 ms como máximo, el tiempo de cuatro lecturas, y entonces apaga el LED.
+- *¿Por qué `servo_task` no revisa si está encendido?* No hace falta: sin lecturas, duerme en la cola y el servo no se mueve.
+- *¿Por qué `ldr_task` usa `vTaskDelay()` y no `vTaskDelayUntil()`?* Después de un rato apagado, `vTaskDelayUntil()` intentaría recuperar de golpe todas las lecturas perdidas.
+- *¿Qué protege el mutex?* Que la lectura y el ángulo que se muestran correspondan entre sí. `servo_task` escribe los dos juntos.
+- *¿Por qué `oled_task` copia el estado?* Dibujar toma unos 35 ms. Con el mutex tomado todo ese tiempo, el servo y la alarma tendrían que esperar.
+- *¿Por qué un mutex y no un semáforo binario?* Por la herencia de prioridad: si `oled_task` lo tiene y `servo_task` lo necesita, FreeRTOS sube la prioridad de `oled_task` hasta que lo suelte.
+- *¿La alarma usa la posición real del servo?* No, usa el ángulo que se le ordenó. El SG90 no informa su posición.
 
 ## Detalle de los drivers
 
