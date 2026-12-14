@@ -181,7 +181,11 @@ static esp_err_t bus_configuration(void)
  * @details Inputs: none. Output: the returned error code.
  *
  * The _f of the u8g2 setup function means full buffer: the whole screen is drawn in RAM
- * (1024 bytes) and then sent at once. SetPowerSave(0) turns the display on.
+ * (1024 bytes) and then sent at once.
+ *
+ * The memory of the display has random values when it receives power. That is why an empty
+ * image is sent before turning the display on with SetPowerSave(0); otherwise it shows noise
+ * until the first text.
  */
 esp_err_t bsp_display_init(void)
 {
@@ -199,6 +203,10 @@ esp_err_t bsp_display_init(void)
     /* Display model, rotation (R0 = none) and callbacks */
     u8g2_Setup_ssd1306_i2c_128x64_noname_f(&u8g2, U8G2_R0, byte_callback, gpio_and_delay_callback);
     u8g2_InitDisplay(&u8g2);
+
+    /* Erase the random content and only then turn the display on */
+    u8g2_ClearBuffer(&u8g2);
+    u8g2_SendBuffer(&u8g2);
     u8g2_SetPowerSave(&u8g2, 0);
     u8g2_SetFont(&u8g2, DISPLAY_FONT);
 

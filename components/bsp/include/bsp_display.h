@@ -22,7 +22,7 @@ esp_err_t bsp_display_init(void);
 
 /* Replaces the whole screen with the given lines */
 /**
- * @brief Writes every line of the display. It waits for the I2C transfer, about 25 ms. Call
+ * @brief Writes every line of the display. It waits for the I2C transfer, about 35 ms. Call
  * it from a single task.
  *
  * @param[in] lines Text of each line. NULL leaves that line blank; longer lines are cut at
