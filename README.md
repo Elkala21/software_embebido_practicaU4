@@ -1,0 +1,192 @@
+# Práctica U4: control de servo y LEDs con colas de FreeRTOS
+
+Un ESP32 lee la luz con un LDR y mueve un servo según la lectura. Un LED indica si el servo llegó a un extremo o al centro, una pantalla OLED muestra el estado y un botón enciende y apaga el sistema.
+
+> **Estado:** en desarrollo. Los drivers están terminados y probados en la placa. Las tasks se están agregando una por una.
+
+## Índice
+
+- [Hardware](#hardware)
+- [Compilar y grabar](#compilar-y-grabar)
+- [Detalle de los drivers](#detalle-de-los-drivers)
+  - [Botón](#botón-bsp_button)
+  - [LDR y ADC](#ldr-y-adc-bsp_adc)
+  - [Servo](#servo-bsp_servo)
+  - [LED RGB](#led-rgb-bsp_rgb_led)
+  - [Pantalla OLED](#pantalla-oled-bsp_display)
+
+## Hardware
+
+Placa: ESP32 DevKit.
+
+| Parte | Señal | GPIO | Conexión |
+|---|---|---|---|
+| Botón | - | 17 | Entre el GPIO y GND, sin resistencia externa |
+| LDR | Divisor | 34 | 3V3 → LDR → GPIO34 → 10 kΩ → GND |
+| Servo SG90 | Señal | 18 | Alimentación de 5 V, con GND común |
+| LED RGB (cátodo común) | Rojo / verde / azul | 13 / 12 / 14 | Una resistencia por color, cátodo a GND |
+| OLED SSD1306 128x64 | SDA / SCL | 22 / 21 | Alimentación de 3.3 V |
+
+Puntos a cuidar:
+
+- **Los GPIO del ESP32 solo soportan 3.3 V.** El divisor del LDR va a 3V3. La OLED también, porque en algunos módulos las resistencias de SDA y SCL van conectadas a su alimentación.
+- **El GPIO12 (verde) es un pin de arranque.** El ESP32 lo lee al encender para elegir el voltaje de la flash, y en alto puede impedir que arranque. Un LED de cátodo común solo puede llevarlo hacia GND, que es el valor correcto.
+
+Todos los pines y valores de configuración están en [`bsp_config.h`](components/bsp/src/bsp_config.h).
+
+## Compilar y grabar
+
+Requiere ESP-IDF v5.5 o posterior. La primera compilación necesita internet para descargar la librería [u8g2](https://github.com/olikraus/u8g2).
+
+```
+idf.py build
+idf.py -p PUERTO flash monitor
+```
+
+## Detalle de los drivers
+
+### Botón (`bsp_button`)
+
+Usa una **interrupción**: el periférico GPIO vigila el pin y, cuando cambia, la CPU detiene por un momento lo que hace para ejecutar `button_isr()`. Mientras tanto, la task que espera el botón duerme sin gastar CPU.
+
+```
+pin 1→0 ──> periférico GPIO ──> button_isr() ──semáforo──> la task despierta
+```
+
+**Configuración del pin**
+
+| Campo | Valor | Razón |
+|---|---|---|
+| `pin_bit_mask` | `1ULL << 17` | Un bit por pin. Es de 64 bits porque hay GPIO hasta el 39 |
+| `pull_up_en` | `GPIO_PULLUP_ENABLE` | Mantiene el pin en 1 al soltar; sin ella leería ruido |
+| `intr_type` | `GPIO_INTR_NEGEDGE` | Avisa en el flanco de bajada, al presionar |
+
+Con `POSEDGE` avisaría al soltar, con `ANYEDGE` en ambos casos y con `LOW_LEVEL` sin parar mientras esté presionado.
+
+**La interrupción**
+
+- `IRAM_ATTR` guarda la función en la RAM interna, más rápida que la flash.
+- `xSemaphoreGiveFromISR()` es la versión para interrupciones: nunca espera.
+- `task_woken` queda en `pdTRUE` si la task que despertó tiene más prioridad que la interrumpida. En ese caso, `portYIELD_FROM_ISR()` pasa directo a ella en vez de esperar al siguiente tick.
+
+**Antirrebote.** Ejemplo de una pulsación de 200 ms con 8 ms de rebote:
+
+| Tiempo | Qué pasa | Semáforo |
+|---|---|---|
+| 0 ms | Flanco: la interrupción da el semáforo y la task despierta | lleno → vacío |
+| 0-8 ms | Los rebotes lo dan otra vez; solo cabe uno | lleno |
+| 30 ms | La task lo vacía y lee el pin: sigue en 0, es una pulsación | vacío |
+| 200 ms | Al soltar también hay rebotes: la task despierta | lleno → vacío |
+| 230 ms | El pin está en 1: se ignora y vuelve a dormir | vacío |
+
+**Decisiones**
+
+- *¿Por qué el antirrebote no está en la interrupción?* Una interrupción no puede dormir. Esperar ahí 30 ms retrasaría las tasks y otras interrupciones del mismo núcleo.
+- *¿Por qué un semáforo y no un `bool`?* El `bool` habría que revisarlo continuamente; el semáforo despierta a la task.
+- *¿Por qué binario y no contador?* El contador sumaría los rebotes como pulsaciones.
+- *¿Por qué no un mutex?* Un mutex protege un recurso y lo libera la misma task que lo tomó. Aquí uno avisa y otro recibe. Además, no se puede usar desde una interrupción.
+
+### LDR y ADC (`bsp_adc`)
+
+El ADC convierte el voltaje de un pin en un número. El driver es genérico: el LDR es una fila de la tabla `channels[]`, y agregar otro sensor analógico es agregar otra.
+
+El LDR baja su resistencia con la luz. En el divisor, más luz significa más voltaje en el GPIO34 y una lectura mayor.
+
+| Opción | Elegida | Razón |
+|---|---|---|
+| Unidad | `ADC_UNIT_1` | La unidad 2 se comparte con el WiFi |
+| Canal | `ADC_CHANNEL_6` | Es el que está conectado físicamente al GPIO34 |
+| Modo | *oneshot* | Una conversión cada vez que se pide. El modo continuo es para miles de muestras por segundo |
+| Resolución | 12 bits | La máxima del ESP32: de 0 a 4095 |
+| Atenuación | 12 dB | Permite medir hasta unos 3.1 V |
+
+**Atenuación.** El ADC solo mide hasta cerca de 1 V. Con 12 dB el voltaje se divide entre 10^(12/20) ≈ 4 antes de medirlo. A cambio, pierde linealidad por encima de unos 2.45 V. No afecta al proyecto, porque usa límites medidos con el LDR y no voltajes.
+
+**Promedio.** Cada lectura es el promedio de 16, para reducir el ruido. La suma máxima es 16 × 4095 = 65520, muy cerca del límite de 16 bits (65535), así que se guarda en un `uint32_t`.
+
+**Lecturas medidas**
+
+| Situación | Lectura |
+|---|---|
+| LDR muy tapado | 78-190 |
+| Tapado a medias | 1250-1550 |
+| Luz del cuarto | 2250-3700, según la luz del momento |
+| Lámpara del celular | 3840-3907 |
+
+### Servo (`bsp_servo`)
+
+El servo espera un pulso cada 20 ms, y el ancho del pulso define el ángulo: 544 µs = 0° y 2400 µs = 180°.
+
+```
+pulso = 544 + ángulo × (2400 − 544) / 180        90° → 1472 µs
+```
+
+Se usa **MCPWM**, el periférico de PWM para motores. Sus piezas:
+
+| Pieza | Función | Configuración |
+|---|---|---|
+| Timer | Cuenta de 0 a 20000 y vuelve a empezar | 1 MHz: 1 cuenta = 1 µs; 20000 cuentas = 20 ms |
+| Operador | Une el timer con las otras piezas | Mismo grupo que el timer |
+| Comparador | Guarda en qué cuenta termina el pulso | El ancho en µs, directamente |
+| Generador | Maneja el pin | Alto cuando el timer está en 0, bajo al llegar al valor del comparador |
+
+**Grupos.** El ESP32 tiene 2 grupos MCPWM, cada uno con 3 timers y 3 operadores, y cada operador con 2 comparadores y 2 generadores. Un servo usa uno de cada uno. Se eligió el grupo 0, aunque el 1 funcionaría igual. La única regla es que el timer y el operador sean del mismo grupo.
+
+**¿Por qué no LEDC?** En el ESP32, `ledc_update_duty()` espera a que se aplique el cambio anterior, lo que a 50 Hz puede tomar unos 20 ms. MCPWM guarda el valor nuevo y el hardware lo aplica al empezar el siguiente periodo (`update_cmp_on_tez`), sin detener a la task ni cortar un pulso a la mitad.
+
+### LED RGB (`bsp_rgb_led`)
+
+Usa **LEDC**, el periférico de PWM para LEDs: un timer define la frecuencia y cada color tiene su propio canal con su brillo.
+
+| Opción | Elegida | Razón |
+|---|---|---|
+| Modo | `LEDC_LOW_SPEED_MODE` | El único disponible en todas las variantes del ESP32 |
+| Timer | `LEDC_TIMER_0` | Uno solo: los tres colores usan la misma frecuencia |
+| Canales | 0, 1 y 2 | Uno por color, para que tengan brillo independiente |
+| Frecuencia | 5 kHz | Muy por encima del parpadeo que percibe el ojo |
+| Resolución | 8 bits | 256 niveles, igual que el rango de brillo de 0 a 255 |
+
+El cambio se hace en dos pasos: `ledc_set_duty()` escribe el valor y `ledc_update_duty()` lo aplica.
+
+### Pantalla OLED (`bsp_display`)
+
+Participan tres partes:
+
+```
+aplicación ──líneas de texto──> u8g2 ──bytes──> driver I2C ──> pantalla
+```
+
+La librería u8g2 sabe dibujar letras y conoce los comandos del SSD1306, pero no sabe usar el I2C del ESP32. Para eso llama a dos funciones del driver (callbacks):
+
+- `byte_callback()` envía bytes. `START_TRANSFER` vacía el paquete, `SEND` agrega bytes y `END_TRANSFER` lo envía.
+- `gpio_and_delay_callback()` espera los milisegundos que pida u8g2.
+
+**Variables del driver**
+
+| Variable | Tipo | Contenido |
+|---|---|---|
+| `u8g2` | `u8g2_t` (struct de la librería) | El estado de u8g2: los callbacks, el modelo de pantalla, la letra y un puntero a la imagen |
+| `device` | `i2c_master_dev_handle_t` (puntero a un struct privado de ESP-IDF) | A qué dispositivo del bus enviar |
+| `transfer` | `uint8_t[32]` | El paquete que se está armando. El mayor es de 25 bytes: 24 de imagen y 1 de control |
+| `frame_err` | `esp_err_t` | El primer error de la pantalla actual, porque los callbacks solo pueden devolver 1 o 0 |
+
+**Configuración del bus I2C**
+
+| Campo | Valor | Razón |
+|---|---|---|
+| `i2c_port` | `I2C_NUM_0` | Uno de los dos periféricos I2C; son equivalentes |
+| `glitch_ignore_cnt` | 7 | Ignora pulsos de menos de 7 ciclos de 80 MHz (87 ns). Un bit dura 2500 ns |
+| `enable_internal_pullup` | `true` | Solo de respaldo: el módulo trae sus propias resistencias |
+| `device_address` | `0x3C` | Dirección usual de estos módulos, de 7 bits. Con el bit de escritura se envía `0x78` |
+| `scl_speed_hz` | 400 kHz | El máximo del SSD1306 |
+
+**Inicio.** El nombre de `u8g2_Setup_ssd1306_i2c_128x64_noname_f()` describe la configuración: chip, conexión, tamaño, módulo genérico y `_f` de *full buffer* (la imagen completa en RAM). Esta función solo llena el struct. Después:
+
+1. `u8g2_InitDisplay()` envía los comandos de arranque.
+2. `u8g2_ClearBuffer()` y `u8g2_SendBuffer()` borran la memoria de la pantalla, que al recibir energía tiene valores al azar y se vería como ruido.
+3. `u8g2_SetPowerSave(0)` la enciende (0 = salir del ahorro de energía).
+4. `u8g2_SetFont()` elige la letra de 6x10 píxeles: 21 columnas y 6 líneas.
+
+**Envío de la imagen.** Son 128 × 64 píxeles a 1 bit = 1024 bytes. La pantalla se divide en 8 franjas de 128 bytes, donde cada byte es una columna de 8 píxeles. Cada franja se envía en 6 paquetes, 48 en total. El byte de control es `0x40` para imagen y `0x00` para comandos.
+
+Actualizar toda la pantalla toma unos 35 ms (medido). Solo debe escribir una task, porque la imagen y el paquete son compartidos.
