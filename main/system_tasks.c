@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "bsp_adc.h"
 #include "bsp_button.h"
+#include "bsp_rgb_led.h"
 #include "bsp_servo.h"
 #include "esp_err.h"
 #include "esp_log.h"
@@ -17,11 +18,16 @@
 #define TASK_STACK_BYTES        4096
 #define BUTTON_TASK_PRIORITY    5
 #define SERVO_TASK_PRIORITY     4
+#define ALARM_TASK_PRIORITY     4
 #define LDR_TASK_PRIORITY       3
 
 #define LDR_PERIOD_MS           50
-#define LDR_RAW_DARK            200
-#define LDR_RAW_BRIGHT          3900
+#define LDR_RAW_DARK            400
+#define LDR_RAW_BRIGHT          3500
+
+#define ALARM_TOLERANCE_DEG     5
+#define ALARM_CENTER_DEG        (BSP_SERVO_ANGLE_MAX_DEG / 2)
+#define ALARM_TIMEOUT_MS        200
 
 #define QUEUE_LENGTH            5
 
@@ -29,6 +35,7 @@ static const char *TAG = "system";
 
 static EventGroupHandle_t system_events = NULL;
 static QueueHandle_t light_queue = NULL;
+static QueueHandle_t angle_queue = NULL;
 
 static uint8_t light_to_angle(uint16_t raw)
 {
@@ -41,6 +48,12 @@ static uint8_t light_to_angle(uint16_t raw)
     }
 
     return (uint8_t)(((uint32_t)(raw - LDR_RAW_DARK) * BSP_SERVO_ANGLE_MAX_DEG) / (LDR_RAW_BRIGHT - LDR_RAW_DARK));
+}
+
+static void set_alarm_leds(uint8_t red, uint8_t green)
+{
+    ESP_ERROR_CHECK(bsp_rgb_led_set_channel(BSP_RGB_LED_CHANNEL_RED, red));
+    ESP_ERROR_CHECK(bsp_rgb_led_set_channel(BSP_RGB_LED_CHANNEL_GREEN, green));
 }
 
 static void button_task(void *arg)
@@ -88,6 +101,35 @@ static void servo_task(void *arg)
 
         uint8_t angle_deg = light_to_angle(raw);
         ESP_ERROR_CHECK(bsp_servo_set_angle(angle_deg));
+        (void)xQueueSend(angle_queue, &angle_deg, portMAX_DELAY);
+    }
+}
+
+static void alarm_task(void *arg)
+{
+    (void)arg;
+
+    while (true) {
+        uint8_t angle_deg = 0;
+        BaseType_t received = xQueueReceive(angle_queue, &angle_deg, pdMS_TO_TICKS(ALARM_TIMEOUT_MS));
+
+        if (received != pdPASS) {
+            set_alarm_leds(0, 0);
+            continue;
+        }
+
+        if ((angle_deg <= ALARM_TOLERANCE_DEG) || (angle_deg >= (BSP_SERVO_ANGLE_MAX_DEG - ALARM_TOLERANCE_DEG))) {
+            set_alarm_leds(BSP_RGB_LED_BRIGHTNESS_MAX, 0);
+            continue;
+        }
+
+        if ((angle_deg >= (ALARM_CENTER_DEG - ALARM_TOLERANCE_DEG))
+            && (angle_deg <= (ALARM_CENTER_DEG + ALARM_TOLERANCE_DEG))) {
+            set_alarm_leds(0, BSP_RGB_LED_BRIGHTNESS_MAX);
+            continue;
+        }
+
+        set_alarm_leds(0, 0);
     }
 }
 
@@ -105,7 +147,19 @@ esp_err_t system_tasks_start(void)
         return ESP_ERR_NO_MEM;
     }
 
+    angle_queue = xQueueCreate(QUEUE_LENGTH, sizeof(uint8_t));
+
+    if (angle_queue == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
     BaseType_t created = xTaskCreate(button_task, "button", TASK_STACK_BYTES, NULL, BUTTON_TASK_PRIORITY, NULL);
+
+    if (created != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    created = xTaskCreate(alarm_task, "alarm", TASK_STACK_BYTES, NULL, ALARM_TASK_PRIORITY, NULL);
 
     if (created != pdPASS) {
         return ESP_ERR_NO_MEM;
